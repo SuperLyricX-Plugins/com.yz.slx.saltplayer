@@ -135,6 +135,25 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
         if (!held) context.logger.d("holdTrack rejected for ${song.songId}")
     }
 
+    private fun resolveMetadata(
+        sourceText: String,
+        songId: String,
+        meta: SaltSongMeta?,
+    ): SaltSongMeta {
+        val hostTitle = SaltMetadataSanitizer.cleanTitle(meta?.title)
+        val hostArtist = SaltMetadataSanitizer.clean(meta?.artist)
+        val hostAlbum = SaltMetadataSanitizer.clean(meta?.album)
+        val artist = hostArtist.ifEmpty { SaltLyricFallback.artistFromLyrics(sourceText) }
+        val title = hostTitle.ifEmpty { SaltLyricFallback.titleFromLyrics(sourceText, artist) }
+        return SaltSongMeta(
+            songId = meta?.songId ?: songId,
+            title = title,
+            artist = artist,
+            album = hostAlbum,
+            durationMs = meta?.durationMs ?: 0L,
+        )
+    }
+
     private fun handleLyrics(
         context: AppHookContext,
         sourceText: String,
@@ -156,9 +175,9 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
                 handleSong(context, hostSong)
             }
         }
-        // If neither source has the track, leave title/artist/album blank so the parser falls
-        // back to the lyric document's own [ti:]/[ar:] tags instead of a stale track.
-        val resolved = meta ?: SaltSongMeta(songId, "", "", "", 0L)
+        // Sanitize host metadata and fill a missing/placeholder title from this lyric document
+        // only (never from a previous track or MediaMetadata).
+        val resolved = resolveMetadata(sourceText, songId, meta)
         context.logger.d(
             "Lyrics received: songId=$songId len=${sourceText.length} " +
                 "title=\"${resolved.title}\" artist=\"${resolved.artist}\" metaResolved=${meta != null}",
@@ -172,6 +191,21 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
                 context.logger.e("Lyric processing failed", t)
             }
         }
+    }
+
+    private fun sanitizeDoc(doc: PluginLyricDoc, meta: SaltSongMeta): PluginLyricDoc {
+        val title = SaltMetadataSanitizer.cleanTitle(doc.title).ifEmpty { meta.title }
+        val artist = SaltMetadataSanitizer.clean(doc.artist).ifEmpty { meta.artist }
+        val album = SaltMetadataSanitizer.clean(doc.album).ifEmpty { meta.album }
+        if (title == doc.title && artist == doc.artist && album == doc.album) return doc
+        return PluginLyricDoc(
+            lines = doc.lines,
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = doc.durationMs,
+            lyricId = doc.lyricId,
+        )
     }
 
     private fun processLyrics(
@@ -198,7 +232,7 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
             return
         }
 
-        var doc: PluginLyricDoc = parsed
+        var doc: PluginLyricDoc = sanitizeDoc(parsed, meta)
         if (SaltPlayerSettings.mergeCoreTranslation(context.config)) {
             val hasTranslation = doc.lines.any { !it.translation.isNullOrBlank() }
             if (!hasTranslation && meta.title.isNotBlank()) {

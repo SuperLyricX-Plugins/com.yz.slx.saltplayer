@@ -22,6 +22,111 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
 /**
+ * Cleans `Song`/lyric metadata before it is submitted to SuperLyricX.
+ *
+ * Salt's ID3 reader can leave a leading U+FEFF on text frames whose tags carry a doubled BOM
+ * (e.g. `TIT2 = 01 FF FE FF FE ...`), and lyric documents may carry placeholder title tags such
+ * as `[ti:？]`. Kotlin's `trim()` does not strip U+FEFF, so a raw value would either keep the
+ * invisible marker or be discarded as unusable and fall back to the lyric's `？` placeholder.
+ */
+internal object SaltMetadataSanitizer {
+    fun clean(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        val stripped = buildString(raw.length) {
+            for (ch in raw) {
+                if (!isInvisible(ch)) append(ch)
+            }
+        }
+        return stripped.trim()
+    }
+
+    /** Same as [clean], plus turns blank or `?`/`？`-only placeholder values into `""`. */
+    fun cleanTitle(raw: String?): String {
+        val cleaned = clean(raw)
+        if (cleaned.isEmpty()) return ""
+        if (cleaned.all { it == '?' || it == '？' || it.isWhitespace() }) return ""
+        return cleaned
+    }
+
+    private fun isInvisible(ch: Char): Boolean =
+        ch == '\uFEFF' || ch == '\uFFFE' ||
+            ch == '\u200B' || ch == '\u200C' || ch == '\u200D' ||
+            ch == '\u2060' || ch == '\u00AD' ||
+            ch.isISOControl()
+}
+
+/**
+ * Derives missing metadata from the current track's own lyric document only.
+ * Never reads another track or the host's polluted `MediaMetadata`.
+ */
+internal object SaltLyricFallback {
+    private val leadTag = Regex("""^\[(ti|ar|al):(.*)]$""", RegexOption.IGNORE_CASE)
+    private val leadTimestamp = Regex("""^(?:\s*\[\d{1,4}:\d{1,3}(?:[.:]\d{1,3})?])+\s*""")
+    private val creditSeparator = Regex("""\s+[-–—]\s+""")
+    private val artistTokenSplitter = Regex("""[\s/、,，&＆;；+×]+""")
+
+    fun titleFromLyrics(sourceText: String, artist: String): String {
+        var tagTitle = ""
+        var firstLine = ""
+        for (rawLine in sourceText.lineSequence()) {
+            val line = SaltMetadataSanitizer.clean(rawLine)
+            if (line.isEmpty()) continue
+            val tag = leadTag.matchEntire(line)
+            if (tag != null) {
+                if (tag.groupValues[1].equals("ti", ignoreCase = true) && tagTitle.isEmpty()) {
+                    tagTitle = SaltMetadataSanitizer.cleanTitle(tag.groupValues[2])
+                }
+                continue
+            }
+            if (firstLine.isEmpty()) {
+                // Skip bracketed metadata lines such as `[by:...]` or `[offset:...]`.
+                if (line.startsWith("[") && !leadTimestamp.containsMatchIn(line)) continue
+                firstLine = SaltMetadataSanitizer.cleanTitle(line.replaceFirst(leadTimestamp, ""))
+            }
+        }
+        if (tagTitle.isNotEmpty()) return tagTitle
+        return titleFromCreditLine(firstLine, artist)
+    }
+
+    fun artistFromLyrics(sourceText: String): String {
+        for (rawLine in sourceText.lineSequence()) {
+            val tag = leadTag.matchEntire(SaltMetadataSanitizer.clean(rawLine)) ?: continue
+            if (tag.groupValues[1].equals("ar", ignoreCase = true)) {
+                val artist = SaltMetadataSanitizer.cleanTitle(tag.groupValues[2])
+                if (artist.isNotEmpty()) return artist
+            }
+        }
+        return ""
+    }
+
+    private fun titleFromCreditLine(line: String, artist: String): String {
+        if (line.isEmpty()) return ""
+        val separators = creditSeparator.findAll(line).toList()
+        if (separators.isEmpty()) return ""
+        // Prefer the rightmost credit so a title containing " - " keeps its full text.
+        val last = separators.last()
+        if (artistMatches(SaltMetadataSanitizer.cleanTitle(line.substring(last.range.last + 1)), artist)) {
+            return SaltMetadataSanitizer.cleanTitle(line.substring(0, last.range.first))
+        }
+        // Then the leftmost credit for artist-first files such as "artist - title - extra".
+        val first = separators.first()
+        if (artistMatches(SaltMetadataSanitizer.cleanTitle(line.substring(0, first.range.first)), artist)) {
+            return SaltMetadataSanitizer.cleanTitle(line.substring(first.range.last + 1))
+        }
+        // Without a matching known artist the order cannot be determined; do not guess.
+        return ""
+    }
+
+    private fun artistMatches(value: String, artist: String): Boolean {
+        if (value.isEmpty() || artist.isEmpty()) return false
+        if (value.equals(artist, ignoreCase = true)) return true
+        val valueTokens = value.lowercase().split(artistTokenSplitter).filterTo(HashSet()) { it.isNotEmpty() }
+        val artistTokens = artist.lowercase().split(artistTokenSplitter).filterTo(HashSet()) { it.isNotEmpty() }
+        return valueTokens.any { it in artistTokens }
+    }
+}
+
+/**
  * Real track fields from Salt's own `com.salt.music.data.entry.Song`.
  *
  * Salt overwrites `MediaMetadata` title/artist with lyric lines once Bluetooth lyrics are on,
@@ -35,9 +140,9 @@ internal data class SaltSongMeta(
     val durationMs: Long,
 ) {
     fun toTrackOverride(): TrackOverride? {
-        val cleanTitle = title.takeIf { it.isNotBlank() }
-        val cleanArtist = artist.takeIf { it.isNotBlank() }
-        val cleanAlbum = album.takeIf { it.isNotBlank() }
+        val cleanTitle = SaltMetadataSanitizer.cleanTitle(title).takeIf { it.isNotEmpty() }
+        val cleanArtist = SaltMetadataSanitizer.clean(artist).takeIf { it.isNotEmpty() }
+        val cleanAlbum = SaltMetadataSanitizer.clean(album).takeIf { it.isNotEmpty() }
         val cleanDuration = durationMs.takeIf { it > 0L }
         if (cleanTitle == null && cleanArtist == null && cleanAlbum == null && cleanDuration == null) {
             return null
@@ -277,9 +382,9 @@ internal class SaltAnchors(
         if (songId.isEmpty()) return null
         return SaltSongMeta(
             songId = songId,
-            title = callString(song, "getTitle"),
-            artist = callString(song, "getArtist"),
-            album = callString(song, "getAlbum"),
+            title = SaltMetadataSanitizer.cleanTitle(callString(song, "getTitle")),
+            artist = SaltMetadataSanitizer.clean(callString(song, "getArtist")),
+            album = SaltMetadataSanitizer.clean(callString(song, "getAlbum")),
             durationMs = callLong(song, "getDuration"),
         )
     }
